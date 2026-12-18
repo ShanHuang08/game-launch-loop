@@ -177,7 +177,8 @@ function fillForm(config) {
   const request = config.request || {};
   $('#username').value = request.username || '';
   $('#language').value = request.language || 'en';
-  $('#platform').value = request.platform || 'WEB';
+  const platform = String(request.platform || 'WEB').toUpperCase();
+  $('#platform').value = ['WEB', 'H5'].includes(platform) ? platform : 'WEB';
   $('#lobbyUrl').value = request.lobbyUrl || 'https://www.google.com/';
   $('#ipAddress').value = request.ipAddress || '192.228.180.86';
   renderEnvControls();
@@ -311,7 +312,8 @@ async function searchOpenSearchLogs() {
       body: JSON.stringify(buildOpenSearchPayload()),
     });
     $('#logOutput').textContent = `${result.stdout || ''}${result.stderr ? `\n${result.stderr}` : ''}`;
-    setStatus(result.ok ? 'OpenSearch search completed' : 'OpenSearch search failed', result.ok ? 'ok' : 'error');
+    const searchError = openSearchSearchError(result);
+    setStatus(result.ok ? 'OpenSearch search completed' : searchError, result.ok ? 'ok' : 'error');
   } catch (error) {
     setStatus(error.message, 'error');
   } finally {
@@ -320,6 +322,21 @@ async function searchOpenSearchLogs() {
     searchButton.disabled = false;
     searchButton.textContent = 'Search';
   }
+}
+
+function openSearchSearchError(result) {
+  const output = `${result.stdout || ''}\n${result.stderr || ''}`.toLowerCase();
+  const cloudflareMarkers = [
+    'cloudflare',
+    'attention required',
+    'you have been blocked',
+    'access denied',
+    'cf-ray',
+  ];
+  if (cloudflareMarkers.some((marker) => output.includes(marker))) {
+    return 'Cloudflare blocked OpenSearch access. Please connect to Tailscale and rerun or close multiple VPNs.';
+  }
+  return result.stderr?.trim() || result.stdout?.trim() || 'OpenSearch search failed';
 }
 
 async function clearOpenSearchLogs() {

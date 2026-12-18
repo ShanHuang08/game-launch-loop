@@ -19,6 +19,10 @@ from urllib.request import Request, urlopen
 
 
 DEFAULT_CONFIG = "config.json"
+DAILY_PLAN_USERNAME_PREFIXES = {
+    "Launch_QA_games.json": "qa_test_user",
+    "Launch_STG_games.json": "stg_test_user",
+}
 COMMON_GAME_CODE_COLUMNS = ("gameCode", "game_code", "GAME_CODE", "code")
 REPORT_TIMEZONE = timezone(timedelta(hours=8))
 RESULT_ERROR_WRAP_LENGTH = 100
@@ -33,7 +37,7 @@ OPENSEARCH_INDEX_PATTERNS = {
 }
 CLOUDFLARE_VPN_HINT = (
     "Cloudflare blocked one or more launch game requests. "
-    "Please connect to FlyVPN and rerun or close multiple VPNs."
+    "Please connect to Tailscale and rerun or close multiple VPNs."
 )
 
 
@@ -101,6 +105,11 @@ def parse_args():
         action="store_true",
         help="Do not open the generated Markdown report in Google Chrome.",
     )
+    parser.add_argument(
+        "--skip-opensearch-errors",
+        action="store_true",
+        help="Skip OpenSearch error lookup when launch response status is SC_VENDOR_ERROR.",
+    )
     return parser.parse_args()
 
 
@@ -120,7 +129,26 @@ def load_json_launch_plan(path):
         payload = json.load(file)
     if not isinstance(payload, dict):
         raise SystemExit("JSON launch plan must be an object.")
+    update_daily_plan_username(json_path, payload)
     return payload
+
+
+def update_daily_plan_username(json_path, payload):
+    username_prefix = DAILY_PLAN_USERNAME_PREFIXES.get(json_path.name)
+    if username_prefix is None:
+        return False
+
+    username = f"{username_prefix}{datetime.now(REPORT_TIMEZONE).strftime('%y%m%d')}"
+    if payload.get("username") == username:
+        return False
+
+    payload["username"] = username
+    json_path.write_text(
+        json.dumps(payload, indent=4, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Updated {json_path.name} username: {username}")
+    return True
 
 
 def parse_game_range(value):
@@ -391,6 +419,7 @@ def post_json_endpoint(
                 "http_status": response.status,
                 "response_body": body,
                 "error": "",
+                "timeout_response": "",
             }
     except HTTPError as error:
         body = error.read().decode("utf-8", errors="replace")
@@ -399,6 +428,7 @@ def post_json_endpoint(
             "http_status": error.code,
             "response_body": body,
             "error": f"HTTPError: {error.reason}",
+            "timeout_response": "",
         }
     except URLError as error:
         message = f"URLError: {error.reason}"
@@ -409,13 +439,24 @@ def post_json_endpoint(
             "http_status": "",
             "response_body": "",
             "error": message,
+            "timeout_response": "",
         }
-    except TimeoutError:
+    except TimeoutError as error:
+        timeout_response = {
+            "endpoint": request.full_url,
+            "method": request.method,
+            "timeout_seconds": timeout,
+            "exception_type": type(error).__name__,
+            "message": str(error).strip() or "request timed out",
+            "http_status": "",
+            "response_body": "",
+        }
         return {
             "ok": False,
             "http_status": "",
             "response_body": "",
             "error": "TimeoutError",
+            "timeout_response": timeout_response,
         }
 
 
@@ -625,8 +666,22 @@ def fetch_opensearch_launch_log(env_name, username, game_code, timeout=60):
 
 
 def enrich_opensearch_errors(results, config):
-    """Keep launch output fast; OpenSearch lookups are only run by explicit UI actions."""
-    return
+    """Look up OpenSearch details only for SC_VENDOR_ERROR launch responses."""
+    if not results or config.get("dry_run"):
+        return
+
+    for result in results:
+        if parse_response_status(result.get("response_body", "")) != "SC_VENDOR_ERROR":
+            continue
+
+        lookup = fetch_opensearch_launch_log(
+            result.get("env", ""),
+            result.get("username", ""),
+            result.get("game_code", ""),
+        )
+        opensearch_error = lookup.get("error", "").strip()
+        if opensearch_error:
+            result["error"] = opensearch_error
 
 
 def parse_response_status(response_body):
@@ -763,6 +818,10 @@ def is_launch_success(result, launch_url, token):
     return bool(result["ok"] and launch_url and token)
 
 
+def should_post_game_session(result, response_status, token):
+    return bool(result["ok"] and response_status == "SC_OK" and token)
+
+
 def has_cloudflare_block(results):
     return any(result.get("cloudflare_blocked") for result in results)
 
@@ -855,6 +914,7 @@ def run(
                 "http_status": "DRY_RUN",
                 "response_body": "",
                 "error": "",
+                "timeout_response": "",
             }
         else:
             skip_tls_verify = (
@@ -884,7 +944,7 @@ def run(
                 "response_body": "",
                 "error": "",
             }
-        elif launch_success:
+        elif should_post_game_session(result, response_status, token):
             game_session_result = post_game_session(
                 env_config,
                 token,
@@ -930,6 +990,7 @@ def run(
                 "game_session_error": game_session_result["error"],
                 "game_session_request_body": game_session_result["request_body"],
                 "game_session_response_body": game_session_result["response_body"],
+                "timeout_response": result.get("timeout_response", ""),
             }
         )
 
@@ -1001,6 +1062,7 @@ def run_json_launch_items(
                 "http_status": "DRY_RUN",
                 "response_body": "",
                 "error": "",
+                "timeout_response": "",
             }
             skip_tls_verify = True
         else:
@@ -1031,7 +1093,7 @@ def run_json_launch_items(
                 "response_body": "",
                 "error": "",
             }
-        elif launch_success:
+        elif should_post_game_session(result, response_status, token):
             game_session_result = post_game_session(
                 item_env_config,
                 token,
@@ -1078,6 +1140,7 @@ def run_json_launch_items(
                 "game_session_error": game_session_result["error"],
                 "game_session_request_body": game_session_result["request_body"],
                 "game_session_response_body": game_session_result["response_body"],
+                "timeout_response": result.get("timeout_response", ""),
             }
         )
 
@@ -1268,6 +1331,30 @@ def write_markdown(path, config_path, env_names, game_codes, results, dry_run):
             ]
         )
 
+    timeout_results = [
+        result for result in results
+        if result.get("error") == "TimeoutError"
+    ]
+    if timeout_results:
+        lines.extend(["## Timeout Response", ""])
+        for result in timeout_results:
+            timeout_response = result.get("timeout_response", "") or {
+                "exception_type": "TimeoutError",
+                "message": "request timed out",
+                "http_status": "",
+                "response_body": "",
+            }
+            lines.extend(
+                [
+                    f"### {result['index']}. {result['game_code']}",
+                    "",
+                    "```json",
+                    pretty_json(timeout_response),
+                    "```",
+                    "",
+                ]
+            )
+
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return output_path
 
@@ -1275,10 +1362,12 @@ def write_markdown(path, config_path, env_names, game_codes, results, dry_run):
 def pretty_json(value):
     if not value:
         return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, indent=2, ensure_ascii=False)
     try:
         return json.dumps(json.loads(value), indent=2, ensure_ascii=False)
-    except json.JSONDecodeError:
-        return value
+    except (json.JSONDecodeError, TypeError):
+        return str(value)
 
 
 def default_output_path():
@@ -1362,7 +1451,8 @@ def main():
             args.insecure_skip_tls_verify,
             args.include_agent_id_in_body,
         )
-        enrich_opensearch_errors(all_results, json_config)
+        if not args.skip_opensearch_errors:
+            enrich_opensearch_errors(all_results, json_config)
         output_path = write_markdown(
             timestamped_output_path(args.output) if args.output else default_output_path(),
             args.json_input,
@@ -1418,7 +1508,8 @@ def main():
         )
         all_results.extend(env_results)
 
-    enrich_opensearch_errors(all_results, config)
+    if not args.skip_opensearch_errors:
+        enrich_opensearch_errors(all_results, config)
     output_path = write_markdown(
         timestamped_output_path(args.output) if args.output else default_output_path(),
         args.config,

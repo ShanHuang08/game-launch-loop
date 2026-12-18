@@ -298,6 +298,7 @@ def build_command(payload):
             "--json",
             str(plan_path),
             "--no-open",
+            "--skip-opensearch-errors",
         ]
         if payload.get("dryRun"):
             command.append("--dry-run")
@@ -313,6 +314,7 @@ def build_command(payload):
         "--env",
         ",".join(env_names),
         "--no-open",
+        "--skip-opensearch-errors",
     ]
 
     for env_name in env_names:
@@ -345,6 +347,7 @@ def build_test_stg_launch_command():
         "src/game_launch_loop.py",
         "--json",
         "Launch_STG_games.json",
+        "--skip-opensearch-errors",
     ]
 
 
